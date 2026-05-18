@@ -1,0 +1,1756 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>PROD RUN</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #000;
+    font-family: monospace;
+    overflow: hidden;
+    color: #fff;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(ellipse at 50% 50%, #050010 0%, #000 75%);
+  }
+  #stage {
+    position: relative;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    box-shadow: 0 0 40px rgba(47,243,255,0.18), 0 0 120px rgba(255,61,240,0.08);
+    border: 2px solid #111;
+  }
+  canvas {
+    display: block;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    background: #000;
+  }
+  #scanlines {
+    position: absolute; inset: 0;
+    pointer-events: none;
+    background: repeating-linear-gradient(
+      to bottom,
+      rgba(0,0,0,0) 0px,
+      rgba(0,0,0,0) 2px,
+      rgba(0,0,0,0.28) 3px,
+      rgba(0,0,0,0) 4px
+    );
+    mix-blend-mode: multiply;
+  }
+  #vignette {
+    position: absolute; inset: 0;
+    pointer-events: none;
+    background: radial-gradient(ellipse at center, rgba(0,0,0,0) 60%, rgba(0,0,0,0.55) 100%);
+  }
+  #overlay {
+    position: absolute; inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    text-align: center;
+    background: rgba(0,0,0,0.78);
+    pointer-events: auto;
+  }
+  #overlay h1 {
+    font-family: monospace; font-weight: 900; letter-spacing: 2px;
+    color: #ff3df0; text-shadow: 0 0 8px #ff3df0;
+    font-size: 28px; margin: 0 0 12px;
+  }
+  #overlay p {
+    font-family: monospace; color: #2ff3ff;
+    text-shadow: 0 0 6px #2ff3ff; font-size: 13px; margin: 4px 0;
+  }
+  #overlay button {
+    margin-top: 18px; background: #000; color: #39ff7a;
+    border: 2px solid #39ff7a; padding: 10px 18px;
+    font-family: monospace; font-weight: 900; letter-spacing: 2px;
+    cursor: pointer; text-shadow: 0 0 6px #39ff7a;
+    box-shadow: 0 0 14px rgba(57,255,122,0.4) inset;
+  }
+  #overlay button:hover { background: #002a10; }
+  #touchpad {
+    position: absolute; bottom: 8px; right: 8px;
+    display: none;
+    grid-template-columns: 48px 48px 48px;
+    grid-template-rows: 48px 48px 48px;
+    gap: 4px; pointer-events: auto;
+  }
+  #touchpad button {
+    background: rgba(20,20,20,0.7);
+    border: 2px solid #333; color: #2ff3ff;
+    font-size: 18px; font-family: monospace;
+  }
+  @media (hover: none) and (pointer: coarse) {
+    #touchpad { display: grid; }
+  }
+</style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="game" width="480" height="720"></canvas>
+    <div id="vignette"></div>
+    <div id="scanlines"></div>
+    <div id="overlay">
+      <h1 id="overlay-title">PROD RUN</h1>
+      <p id="overlay-line1">Help your AI agent reach production.</p>
+      <p id="overlay-line2">Arrows / WASD to move &nbsp; · &nbsp; R to restart</p>
+      <button id="overlay-btn">PRESS START</button>
+    </div>
+    <div id="touchpad">
+      <span></span><button data-dir="up">▲</button><span></span>
+      <button data-dir="left">◀</button><span></span><button data-dir="right">▶</button>
+      <span></span><button data-dir="down">▼</button><span></span>
+    </div>
+  </div>
+
+<script>
+(() => {
+
+  // ============================================================
+  // Canvas — portrait, matches reference aspect (2:3-ish)
+  // ============================================================
+  const GW = 480;
+  const GH = 720;
+  const TILE = 40;
+  const COLS = GW / TILE;   // 12
+  const ROWS = GH / TILE;   // 18
+
+  // Layout (rows top → bottom):
+  //  0       HUD (1-UP / HI-SCORE / TIME + bar)
+  //  1       PROD server-rack header (banner band, full row)
+  //  2..5    Cloud band: 4 orb lanes (alternating directions) — orbs are PLATFORMS
+  //  6       Purple band: large rolling DATABASES (lane, hazard if not on top)
+  //  7       Purple band: API token blocks (hazard)
+  //  8       Purple band: governance SHIELDS (safe stepping platforms moving)
+  //  9       Firewall lane: brick towers with gates (most are walls, some have openings)
+  // 10       Road: rogue agents + ERR + API mixed, ←
+  // 11       Road: cyan DOC files →
+  // 12       Road: API crowns ←
+  // 13       Road: ERR files →
+  // 14       Road: rogue agents ←
+  // 15..17   Prototype zone (bottom green band — start row 16)
+  //
+  const HUD_ROW           = 0;
+  const PROD_ROW          = 1;          // server rack header
+  const RIVER_ROWS        = [2,3,4,5];
+  const PURPLE_DB_ROW     = 6;
+  const PURPLE_API_ROW    = 7;
+  const PURPLE_SHIELD_ROW = 8;
+  const FIREWALL_ROW      = 9;
+  const ROAD_ROW_MIX      = 10;
+  const ROAD_ROW_DOCS     = 11;
+  const ROAD_ROW_API      = 12;
+  const ROAD_ROW_ERR      = 13;
+  const ROAD_ROW_ROGUE    = 14;
+  const PROTOTYPE_ROWS    = [15,16,17];
+  const START_ROW         = 16;
+
+  const START_LIVES = 3;
+
+  // ============================================================
+  // LEVELS — 3-stage progression (DEV → STAGING → PROD)
+  // ============================================================
+  // Helper: column-center pixel positions for gate alignment
+  const tileCx = c => c * 40 + 20;
+  const LEVELS = [
+    {
+      name: 'DEV',
+      sub:  'Local sandbox',
+      time: 90,
+      mult: { speed: 0.75, spacing: 1.20 },              // slower, more gaps
+      gates: [tileCx(2), tileCx(6), tileCx(9)],
+      color: '#39ff7a',
+    },
+    {
+      name: 'STAGING',
+      sub:  'Pre-flight checks',
+      time: 80,
+      mult: { speed: 1.00, spacing: 1.00 },              // baseline
+      gates: [tileCx(3), tileCx(8)],
+      color: '#ffd83d',
+    },
+    {
+      name: 'PROD',
+      sub:  'Live traffic',
+      time: 70,
+      mult: { speed: 1.30, spacing: 0.85 },              // faster, denser
+      gates: [tileCx(3), tileCx(8)],
+      color: '#ff3df0',
+    },
+  ];
+  const ROUND_TIME = LEVELS[0].time;
+
+  // Stationary operator panda position — anchored in prototype zone
+  const OPERATOR_X = GW / 2;
+  const OPERATOR_Y = (PROTOTYPE_ROWS[1]) * TILE + TILE/2 + 4;
+  // Agent orb start (just above the operator)
+  const AGENT_START_COL = Math.floor(COLS / 2);
+  const AGENT_START_ROW = PROTOTYPE_ROWS[0]; // top of prototype zone
+
+  // ============================================================
+  // Canvas / scaling
+  // ============================================================
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+
+  // ============================================================
+  // Redpanda logo — embedded SVG, loaded as Image
+  // ============================================================
+  const RP_SVG = `<svg width="26" height="22" viewBox="0 0 26 22" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M25.0199 1.54989L22.3264 0L16.5723 3.31072V3.4109L12.5099 1.07344L8.44755 3.4109V3.31072L2.69353 0L0 1.54989V10.1415V14.3139L12.5099 21.5119L25.0199 14.3139V10.1415V1.54989ZM18.2076 4.25058L22.3271 1.88055L23.3863 2.48977V7.31941L18.2084 4.34018V4.2514L18.2076 4.25058ZM1.63525 2.48977L2.69435 1.88055L6.81393 4.25058V4.33936L1.63607 7.3186V2.48895L1.63525 2.48977ZM15.7837 17.7468L12.5108 19.6298L9.23781 17.7468V14.6421L12.5108 12.7591L15.7837 14.6421V17.7468ZM23.3853 13.3732L20.1011 15.2635V11.456L12.5108 7.08893L4.92045 11.456V15.2635L1.63525 13.3732V9.2122L12.5108 2.9548L23.3863 9.2122V13.3732H23.3853Z" fill="#E3401B"/></svg>`;
+  const rpLogo = new Image();
+  rpLogo.src = 'data:image/svg+xml;utf8,' + encodeURIComponent(RP_SVG);
+  let rpLogoReady = false;
+  rpLogo.onload = () => { rpLogoReady = true; };
+
+  // Draw the Redpanda logo at a target pixel size, preserving aspect ratio
+  function drawRpLogo(cx, cy, scale) {
+    if (!rpLogoReady) return;
+    const w = 26 * scale;
+    const h = 22 * scale;
+    ctx.save();
+    ctx.imageSmoothingEnabled = false;
+    // soft glow
+    ctx.shadowBlur = 14; ctx.shadowColor = '#ff5a3c';
+    ctx.drawImage(rpLogo, (cx - w/2)|0, (cy - h/2)|0, w|0, h|0);
+    ctx.restore();
+  }
+
+  function resize() {
+    const stage = document.getElementById('stage');
+    const margin = 32;
+    const availW = window.innerWidth  - margin;
+    const availH = window.innerHeight - margin;
+    const scale = Math.max(1, Math.floor(Math.min(availW / GW, availH / GH)));
+    stage.style.width  = (GW * scale) + 'px';
+    stage.style.height = (GH * scale) + 'px';
+    canvas.style.width  = (GW * scale) + 'px';
+    canvas.style.height = (GH * scale) + 'px';
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ============================================================
+  // Pixel helpers
+  // ============================================================
+  function px(x,y,w,h,color){ ctx.fillStyle = color; ctx.fillRect(x|0,y|0,w|0,h|0); }
+  function glow(x,y,w,h,fill,glowColor){
+    ctx.save();
+    ctx.shadowBlur = 10; ctx.shadowColor = glowColor || fill;
+    ctx.fillStyle = fill;
+    ctx.fillRect(x|0,y|0,w|0,h|0);
+    ctx.restore();
+  }
+  function txt(s, x, y, color, size=8) {
+    ctx.save();
+    ctx.font = `bold ${size}px monospace`;
+    ctx.textBaseline = 'top';
+    ctx.shadowBlur = 6; ctx.shadowColor = color;
+    ctx.fillStyle = color;
+    ctx.fillText(s, x|0, y|0);
+    ctx.restore();
+  }
+  function txtC(s, cx, y, color, size=8) {
+    ctx.save();
+    ctx.font = `bold ${size}px monospace`;
+    ctx.textBaseline = 'top';
+    const w = ctx.measureText(s).width;
+    ctx.shadowBlur = 6; ctx.shadowColor = color;
+    ctx.fillStyle = color;
+    ctx.fillText(s, (cx - w/2)|0, y|0);
+    ctx.restore();
+  }
+  function tileX(c){ return c * TILE + TILE/2; }
+  function tileY(r){ return r * TILE + TILE/2; }
+
+  // ============================================================
+  // Sprites
+  // ============================================================
+
+  // Red panda OPERATOR — front-facing chibi style with cyan/teal headphones,
+  // matching the reference avatar art.
+  function drawOperatorPanda(cx, cy, t, transmitting) {
+    const x = cx - 18, y = cy - 24;       // 36x48 sprite footprint
+    const bob = Math.floor(Math.sin(t/280));
+    // Subtle ground shadow
+    ctx.save(); ctx.globalAlpha = 0.4;
+    px(cx-16, y+44, 32, 3, '#001008');
+    ctx.restore();
+
+    // ===== Body (egg-shaped chibi) =====
+    // Lower body / dark vest area
+    px(x+8,  y+26+bob, 20, 16, '#1a1a1a');         // black vest/torso
+    px(x+8,  y+26+bob, 20, 2,  '#2a2a2a');
+    px(x+8,  y+40+bob, 20, 2,  '#000000');
+    // Side fluff (orange) sticking out from vest
+    px(x+5,  y+28+bob, 4, 10, '#d65a1b');
+    px(x+5,  y+28+bob, 4, 2,  '#ff7a36');
+    px(x+27, y+28+bob, 4, 10, '#d65a1b');
+    px(x+27, y+28+bob, 4, 2,  '#ff7a36');
+    // Tiny arm waving (left arm raised)
+    px(x+2,  y+30+bob, 5, 4, '#d65a1b');
+    px(x+1,  y+28+bob, 3, 4, '#d65a1b');
+    px(x+0,  y+27+bob, 2, 3, '#ff7a36');
+    // Right arm down
+    px(x+30, y+32+bob, 5, 4, '#d65a1b');
+    // Feet (dark)
+    px(x+6,  y+42+bob, 8, 4, '#1a1a1a');
+    px(x+22, y+42+bob, 8, 4, '#1a1a1a');
+    px(x+6,  y+45+bob, 8, 1, '#000000');
+    px(x+22, y+45+bob, 8, 1, '#000000');
+
+    // ===== Big front-facing head =====
+    // Outer head silhouette — orange
+    px(x+4,  y+6+bob,  28, 22, '#d65a1b');
+    px(x+4,  y+6+bob,  28, 2,  '#ff7a36');
+    px(x+4,  y+24+bob, 28, 2,  '#7a2a08');
+    // Ears (orange with cream inside)
+    px(x+2,  y+4+bob,  6, 6, '#d65a1b');
+    px(x+28, y+4+bob,  6, 6, '#d65a1b');
+    px(x+3,  y+5+bob,  4, 4, '#ff7a36');
+    px(x+29, y+5+bob,  4, 4, '#ff7a36');
+    px(x+4,  y+6+bob,  3, 3, '#fff5e1');           // cream inner
+    px(x+30, y+6+bob,  3, 3, '#fff5e1');
+
+    // ===== Cream face mask (panda markings) =====
+    // Two cream "eye patches" + cream muzzle
+    px(x+6,  y+12+bob, 8,  8, '#fff5e1');          // left patch
+    px(x+22, y+12+bob, 8,  8, '#fff5e1');          // right patch
+    px(x+12, y+18+bob, 12, 8, '#fff5e1');          // muzzle/cheek
+    // soften patches into rounded shape
+    px(x+6,  y+12+bob, 1, 1, '#d65a1b');
+    px(x+13, y+12+bob, 1, 1, '#d65a1b');
+    px(x+22, y+12+bob, 1, 1, '#d65a1b');
+    px(x+29, y+12+bob, 1, 1, '#d65a1b');
+
+    // ===== Big black chibi eyes =====
+    px(x+9,  y+14+bob, 4, 5, '#1a1a1a');
+    px(x+23, y+14+bob, 4, 5, '#1a1a1a');
+    // catchlights
+    px(x+10, y+15+bob, 1, 1, '#ffffff');
+    px(x+24, y+15+bob, 1, 1, '#ffffff');
+
+    // ===== Nose + mouth =====
+    px(x+17, y+20+bob, 2, 2, '#1a1a1a');
+    px(x+15, y+23+bob, 6, 1, '#1a1a1a');           // simple smile
+
+    // ===== Cyan/teal HEADSET =====
+    // headband arc over the top
+    px(x+8,  y+2+bob, 20, 2, '#1a1a1a');
+    px(x+9,  y+1+bob, 18, 1, '#39ddd6');           // teal highlight
+    px(x+6,  y+3+bob, 2,  3, '#1a1a1a');
+    px(x+28, y+3+bob, 2,  3, '#1a1a1a');
+    // big round earcups (teal/cyan)
+    // left
+    px(x-1,  y+10+bob, 8, 10, '#1a1a1a');
+    px(x,    y+11+bob, 6, 8,  '#39ddd6');
+    px(x+1,  y+12+bob, 4, 2,  '#7af5e8');          // top hl
+    px(x+1,  y+15+bob, 2, 2,  '#0a8a88');          // inner shadow
+    // right
+    px(x+29, y+10+bob, 8, 10, '#1a1a1a');
+    px(x+30, y+11+bob, 6, 8,  '#39ddd6');
+    px(x+31, y+12+bob, 4, 2,  '#7af5e8');
+    px(x+34, y+15+bob, 2, 2,  '#0a8a88');
+
+    // ===== Tail peeking out behind =====
+    px(x+30, y+34+bob, 6, 4, '#7a2a08');
+    px(x+33, y+38+bob, 4, 3, '#3d1408');
+    px(x+30, y+34+bob, 6, 1, '#d65a1b');
+
+    // ===== Tiny controller hint =====
+    if (transmitting) {
+      const blink = Math.floor(t/180) % 2;
+      px(x+2,  y+24+bob, 3, 2, blink ? '#39ff7a' : '#0a4a14'); // signal pip from raised hand
+    }
+
+    // ===== little control panel under feet =====
+    px(x-2, y+47+bob, 40, 4, '#0a1a36');
+    px(x-2, y+47+bob, 40, 1, '#3a6dc9');
+    const blinkA = Math.floor(t/200)%2;
+    const blinkB = Math.floor(t/300)%2;
+    px(x+2,  y+48+bob, 2, 2, blinkA ? '#39ff7a' : '#0a4a14');
+    px(x+10, y+48+bob, 2, 2, blinkB ? '#2ff3ff' : '#0a3a55');
+    px(x+18, y+48+bob, 2, 2, blinkA ? '#ffd83d' : '#a87900');
+    px(x+26, y+48+bob, 2, 2, blinkB ? '#ff3df0' : '#90108a');
+    px(x+34, y+48+bob, 2, 2, blinkA ? '#39ff7a' : '#0a4a14');
+  }
+
+  // Player-controlled AGENT ORB — spherical red panda mascot with CRT face + headset cups
+  // faceMode: 'normal' | 'happy' | 'code' (used during level-clear celebration)
+  // faceTime: seconds since the celebration began (used for code scroll timing)
+  function drawAgentOrb(cx, cy, t, faceMode = 'normal', faceTime = 0) {
+    // soft ground shadow under the orb
+    ctx.save();
+    ctx.globalAlpha = 0.45;
+    px(cx-12, cy+15, 24, 3, '#001a08');
+    ctx.restore();
+
+    // outer warm halo (so it still glows in the game world)
+    const pulse = (Math.sin(t/200) + 1) / 2;
+    ctx.save();
+    ctx.shadowBlur = 18 + pulse*8;
+    ctx.shadowColor = '#ff7a36';
+    ctx.fillStyle = 'rgba(255,90,60,0.0)';
+    ctx.beginPath(); ctx.arc(cx, cy, 17, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+
+    // ===== Headset earcups (sit just outside the body silhouette) =====
+    // left cup — white outer plate
+    ctx.fillStyle = '#fff5e1';
+    ctx.beginPath(); ctx.arc(cx-14, cy+2, 5, 0, Math.PI*2); ctx.fill();
+    // left red dome
+    ctx.fillStyle = '#e8421f';
+    ctx.beginPath(); ctx.arc(cx-13, cy+2, 3, 0, Math.PI*2); ctx.fill();
+    px(cx-14, cy+1, 1, 1, '#ff8a6b'); // dome highlight
+
+    // right cup — white outer plate
+    ctx.fillStyle = '#fff5e1';
+    ctx.beginPath(); ctx.arc(cx+14, cy+2, 5, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#e8421f';
+    ctx.beginPath(); ctx.arc(cx+13, cy+2, 3, 0, Math.PI*2); ctx.fill();
+    px(cx+13, cy+1, 1, 1, '#ff8a6b');
+
+    // ===== Body sphere =====
+    // base
+    ctx.fillStyle = '#ff5a3c';
+    ctx.beginPath(); ctx.arc(cx, cy, 13, 0, Math.PI*2); ctx.fill();
+    // top-left highlight crescent
+    ctx.fillStyle = '#ff8a6b';
+    ctx.beginPath(); ctx.arc(cx-2, cy-2, 11, Math.PI*1.05, Math.PI*1.65); ctx.fill();
+    // bottom-right shadow crescent
+    ctx.fillStyle = '#c93020';
+    ctx.beginPath(); ctx.arc(cx+2, cy+3, 12, Math.PI*0.05, Math.PI*0.55); ctx.fill();
+    // sparkle on top-left
+    px(cx-7, cy-8, 2, 2, '#ffffff');
+    px(cx-8, cy-9, 1, 1, '#ffffff');
+
+    // ===== Panda ears at top =====
+    px(cx-10, cy-12, 4, 4, '#e8421f');
+    px(cx-9,  cy-11, 2, 2, '#fff5e1'); // cream inner
+    px(cx+6,  cy-12, 4, 4, '#e8421f');
+    px(cx+7,  cy-11, 2, 2, '#fff5e1');
+
+    // ===== CRT face frame (cream/orange rounded rectangle) =====
+    // outer cream frame
+    px(cx-9, cy-6, 18, 13, '#ffd0a8');
+    // inner orange bezel
+    px(cx-8, cy-5, 16, 11, '#ff8a4a');
+    // screen base (light gray-cyan CRT)
+    px(cx-7, cy-4, 14, 9, '#dfeeee');
+    // CRT scanlines
+    ctx.save();
+    ctx.globalAlpha = 0.35;
+    for (let yy = cy-4; yy < cy+5; yy += 2) {
+      px(cx-7, yy, 14, 1, '#9ab2b2');
+    }
+    ctx.restore();
+    // CRT glare on top edge
+    px(cx-6, cy-4, 12, 1, '#ffffff');
+
+    // ===== Face on the screen (normal / happy / code) =====
+    // Screen interior is roughly cx-7..cx+6, cy-4..cy+4
+    if (faceMode === 'happy') {
+      // ^ ^ arched smiling eyes
+      px(cx-5, cy-1, 1, 1, '#1a1a1a');
+      px(cx-4, cy-2, 1, 1, '#1a1a1a');
+      px(cx-3, cy-1, 1, 1, '#1a1a1a');
+      px(cx+2, cy-1, 1, 1, '#1a1a1a');
+      px(cx+3, cy-2, 1, 1, '#1a1a1a');
+      px(cx+4, cy-1, 1, 1, '#1a1a1a');
+      // rosy cheek blushes
+      px(cx-6, cy+1, 2, 2, '#ff8aa0');
+      px(cx+4, cy+1, 2, 2, '#ff8aa0');
+      // big U smile
+      px(cx-3, cy+2, 1, 1, '#1a1a1a');
+      px(cx-2, cy+3, 1, 1, '#1a1a1a');
+      px(cx-1, cy+3, 1, 1, '#1a1a1a');
+      px(cx,   cy+3, 1, 1, '#1a1a1a');
+      px(cx+1, cy+3, 1, 1, '#1a1a1a');
+      px(cx+2, cy+3, 1, 1, '#1a1a1a');
+      px(cx+3, cy+2, 1, 1, '#1a1a1a');
+    } else if (faceMode === 'code') {
+      // Scrolling Matrix-y "code" being typed — tinted green over the CRT.
+      // Green wash over the screen so it reads as a terminal.
+      ctx.save();
+      ctx.globalAlpha = 0.4;
+      px(cx-7, cy-4, 14, 9, '#0a3a14');
+      ctx.restore();
+      // Render up to 8 lines that scroll upward through the screen window.
+      const scrollPxPerSec = 22;
+      const scroll = Math.max(0, faceTime) * scrollPxPerSec;
+      for (let i = 0; i < 10; i++) {
+        // Each row's vertical position cycles within the 9px window.
+        const yRel = ((i * 2) - (scroll % 18)) % 18;
+        const ly = cy - 4 + yRel;
+        if (ly < cy - 4 || ly > cy + 4) continue;
+        // Pseudo-random line length and start so it looks like real code lines.
+        const seed = (i * 91 + Math.floor((scroll + i * 13) / 4)) >>> 0;
+        const len = 3 + (seed % 5);
+        const offX = -7 + (seed % 4);
+        const startX = cx + offX;
+        // indent some lines a bit for "code structure" feel
+        const indent = (seed >> 3) % 3;
+        px(startX + indent, ly, len, 1, '#39ff7a');
+        // bright trailing pixel as the typing cursor
+        if ((seed % 5) === 0) {
+          px(startX + indent + len, ly, 1, 1, '#7affb0');
+        }
+      }
+      // Blinking cursor on the most recent line
+      const cursorOn = Math.floor(faceTime * 6) % 2 === 0;
+      if (cursorOn) px(cx + 5, cy + 4, 2, 1, '#7affb0');
+    } else {
+      // NORMAL face — eyes + nose + small mouth dot
+      px(cx-4, cy-2, 2, 3, '#1a1a1a');
+      px(cx+2, cy-2, 2, 3, '#1a1a1a');
+      px(cx-4, cy-2, 1, 1, '#ffffff');
+      px(cx+2, cy-2, 1, 1, '#ffffff');
+      px(cx,   cy+1, 1, 1, '#1a1a1a');
+      px(cx,   cy+3, 1, 1, '#7a4a3a');
+    }
+
+    // ===== Speaker / LED strip below the screen =====
+    px(cx-4, cy+8, 8, 2, '#1a1a1a');
+    const blinkA = Math.floor(t/220)%2;
+    const blinkB = Math.floor(t/360)%2;
+    px(cx-3, cy+8, 1, 1, blinkA ? '#ff3df0' : '#5a1a30');
+    px(cx-1, cy+8, 1, 1, '#ffffff');
+    px(cx+1, cy+8, 1, 1, '#ffffff');
+    px(cx+3, cy+8, 1, 1, blinkB ? '#39ff7a' : '#0a4a14');
+
+    // ===== Orbit pixels — signal/agent feel =====
+    const ang = t/220;
+    for (let i=0;i<3;i++){
+      const a = ang + i*(Math.PI*2/3);
+      const ox = cx + Math.cos(a)*19;
+      const oy = cy + Math.sin(a)*19;
+      ctx.save();
+      ctx.shadowBlur = 6; ctx.shadowColor = '#2ff3ff';
+      ctx.fillStyle = '#2ff3ff';
+      ctx.fillRect((ox-1)|0, (oy-1)|0, 2, 2);
+      ctx.restore();
+    }
+  }
+
+  // Signal beam from operator to agent orb (dashed cyan line + receiving glow)
+  function drawSignalBeam(x1, y1, x2, y2, t) {
+    const dx = x2 - x1, dy = y2 - y1;
+    const len = Math.hypot(dx, dy);
+    if (len < 4) return;
+    const steps = Math.floor(len / 6);
+    const phase = (t / 80) % 6;
+    ctx.save();
+    ctx.shadowBlur = 8; ctx.shadowColor = '#2ff3ff';
+    for (let i=0; i<steps; i++){
+      const f = (i*6 + phase) / len;
+      if (f > 1) continue;
+      const px_ = x1 + dx*f;
+      const py_ = y1 + dy*f;
+      // skip every other dash for "transmitting" feel
+      if ((i % 2) === 0){
+        ctx.fillStyle = '#2ff3ff';
+        ctx.fillRect((px_-1)|0, (py_-1)|0, 2, 2);
+      } else {
+        ctx.fillStyle = '#39ff7a';
+        ctx.fillRect((px_-1)|0, (py_-1)|0, 1, 1);
+      }
+    }
+    ctx.restore();
+  }
+
+  // Cyan glowing data orb (river platform)
+  function drawOrb(cx, cy, t, dir) {
+    const r = 14;
+    // streak trail (opposite direction)
+    ctx.save();
+    ctx.globalAlpha = 0.55;
+    for (let i=1;i<=4;i++){
+      const tx = cx - dir*(r + i*5);
+      ctx.fillStyle = '#1c4a8a';
+      ctx.fillRect((tx-2)|0, (cy-1)|0, 5, 2);
+    }
+    // soft horizontal blur stripes through middle of lane
+    ctx.globalAlpha = 0.25;
+    ctx.fillStyle = '#1c4a8a';
+    ctx.fillRect(0, cy-1, GW, 2);
+    ctx.restore();
+
+    // outer halo
+    ctx.save();
+    ctx.shadowBlur = 18; ctx.shadowColor = '#3aaaff';
+    ctx.fillStyle = '#1f6fd6';
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+    // inner core
+    px(cx-7, cy-7, 14, 14, '#7ed4ff');
+    px(cx-5, cy-9, 10, 4,  '#cdf0ff');
+    px(cx-2, cy-11, 4, 2,  '#ffffff');
+    const pulse = (Math.sin(t/200)+1)/2;
+    ctx.globalAlpha = 0.4 + pulse*0.6;
+    px(cx-1, cy-1, 2, 2, '#ffffff');
+    ctx.globalAlpha = 1;
+  }
+
+  // Purple cylindrical database platform (top purple band)
+  function drawDB(cx, cy) {
+    const w = 60, h = 26;
+    const x = cx - w/2, y = cy - h/2;
+    // shadow
+    px(x, y+h, w, 2, '#0a0220');
+    // body
+    glow(x, y+4, w, h-8, '#7a2dd6', '#a04bff');
+    // top ellipse
+    px(x+2, y, w-4, 6, '#a86cff');
+    px(x+4, y-2, w-8, 4, '#a86cff');
+    // bottom curve
+    px(x+2, y+h-6, w-4, 6, '#5a1aa6');
+    // green LED band
+    for (let i=8;i<w-8;i+=10){
+      px(x+i,   y+h/2-1, 3, 2, '#39ff7a');
+    }
+    // top hl
+    px(x+6, y, 12, 2, '#dab8ff');
+  }
+
+  // Green API/token block (purple band middle)
+  function drawApiToken(cx, cy) {
+    const w = 36, h = 22;
+    const x = cx - w/2, y = cy - h/2;
+    glow(x, y, w, h, '#1aa84a', '#39ff7a');
+    px(x, y, w, 2, '#7affb0');
+    px(x, y+h-2, w, 2, '#0a4a14');
+    // notch left/right
+    px(x-2, y+4, 2, h-8, '#1aa84a');
+    px(x+w, y+4, 2, h-8, '#1aa84a');
+    // dots
+    px(x+6,  y+8,  2, 2, '#fff');
+    px(x+12, y+8,  2, 2, '#fff');
+    px(x+18, y+8,  2, 2, '#fff');
+    px(x+24, y+8,  2, 2, '#fff');
+    px(x+6,  y+13, 16, 2, '#fff');
+  }
+
+  // Green governance shield (purple band bottom — safe ride)
+  function drawShield(cx, cy) {
+    const w = 28, h = 28;
+    const x = cx - w/2, y = cy - h/2;
+    // outer shield outline
+    glow(x+2, y, w-4, 4, '#39ff7a', '#39ff7a');
+    glow(x, y+2, w, h-10, '#39ff7a', '#39ff7a');
+    glow(x+2, y+h-8, w-4, 4, '#39ff7a', '#39ff7a');
+    glow(x+6, y+h-4, w-12, 4, '#39ff7a', '#39ff7a');
+    // inner darker
+    px(x+4, y+4, w-8, h-12, '#0d6e30');
+    // checkmark
+    px(x+8,  y+12, 2, 2, '#fff');
+    px(x+10, y+14, 2, 2, '#fff');
+    px(x+12, y+12, 2, 2, '#fff');
+    px(x+14, y+10, 2, 2, '#fff');
+    px(x+16, y+8,  2, 2, '#fff');
+  }
+
+  // Brick firewall castle with optional gate — sized to fit exactly one tile
+  function drawFirewall(cx, cy, hasGate) {
+    const w = 40, h = 36;
+    const x = cx - w/2, y = cy - h/2;
+    // bricks
+    for (let by = 0; by < h; by += 6) {
+      for (let bx = 0; bx < w; bx += 8) {
+        const off = (by/6)%2===0 ? 0 : 4;
+        px(x+bx-off, y+by, 7, 5, '#aa2a16');
+        px(x+bx-off, y+by, 7, 1, '#ff5a2a');
+      }
+    }
+    // top crenellation
+    for (let i=0;i<w;i+=8){
+      px(x+i, y-4, 6, 4, '#aa2a16');
+    }
+    // flames
+    px(x+4,  y-10, 4, 6, '#ff8a2a');
+    px(x+6,  y-14, 2, 4, '#ffd83d');
+    px(x+w/2-2, y-12, 4, 6, '#ff8a2a');
+    px(x+w/2,   y-16, 2, 4, '#ffd83d');
+    px(x+w-8, y-10, 4, 6, '#ff8a2a');
+    px(x+w-6, y-14, 2, 4, '#ffd83d');
+
+    if (hasGate){
+      // wide cyan arch (passable opening) — full tile-wide so the player clearly fits
+      const gw = 22, gh = h - 4;
+      const gx = x + w/2 - gw/2;
+      const gy = y + 4;
+      px(gx, gy, gw, gh, '#000a18');
+      px(gx-1, gy-1, gw+2, 3, '#2ff3ff');           // top arch
+      px(gx-1, gy, 3, gh, '#2ff3ff');               // left jamb
+      px(gx+gw-2, gy, 3, gh, '#2ff3ff');            // right jamb
+      // arrow up to indicate "pass here"
+      px(gx + gw/2 - 1, gy + 6, 2, 8, '#39ff7a');
+      px(gx + gw/2 - 3, gy + 8, 6, 2, '#39ff7a');
+      px(gx + gw/2 - 5, gy + 10, 10, 2, '#39ff7a');
+    }
+  }
+
+  // ERR file (hazard)
+  function drawErr(cx, cy) {
+    const w = 24, h = 28;
+    const x = cx - w/2, y = cy - h/2;
+    px(x, y, w, h, '#dd2b2b');
+    px(x, y, w, 2, '#ff6a6a');
+    px(x+w-8, y, 8, 6, '#ffd0d0');
+    px(x+w-8, y, 2, 6, '#ffd0d0');
+    // little flame on top
+    px(x+w/2-2, y-4, 4, 4, '#ff8a2a');
+    px(x+w/2-1, y-6, 2, 2, '#ffd83d');
+    ctx.save();
+    ctx.font = 'bold 7px monospace';
+    ctx.fillStyle = '#fff';
+    ctx.textBaseline = 'top';
+    ctx.fillText('ERR', x+3, y+14);
+    ctx.restore();
+  }
+
+  // API crown (yellow with crown — hazard)
+  function drawApiCrown(cx, cy) {
+    const w = 32, h = 22;
+    const x = cx - w/2, y = cy - h/2;
+    px(x, y+6, w, 14, '#ffd83d');
+    px(x, y+6, w, 2, '#fff39a');
+    px(x, y+18, w, 2, '#a87900');
+    // crown spikes
+    px(x+2,    y+1, 4, 6, '#ffd83d');
+    px(x+w/2-2,y-1, 4, 8, '#ffd83d');
+    px(x+w-6,  y+1, 4, 6, '#ffd83d');
+    // gem dots
+    px(x+3,    y+3, 2, 2, '#fff');
+    px(x+w/2-1,y+1, 2, 2, '#fff');
+    px(x+w-5,  y+3, 2, 2, '#fff');
+    ctx.save();
+    ctx.font = 'bold 7px monospace';
+    ctx.fillStyle = '#000';
+    ctx.textBaseline = 'top';
+    ctx.fillText('API', x+8, y+10);
+    ctx.restore();
+  }
+
+  // Rogue agent (pink crab/bot — hazard)
+  function drawRogue(cx, cy, t) {
+    const x = cx - 12, y = cy - 14;
+    const wig = Math.floor(Math.sin(t/120)) * 1;
+    // antenna with bang
+    px(x+11, y+0, 2, 4, '#fff');
+    px(x+10, y-3, 4, 3, '#ff3df0');
+    px(x+11, y-6, 2, 3, '#fff');
+    // body
+    px(x+2, y+6, 20, 14, '#ff3df0');
+    px(x+2, y+6, 20, 2, '#ffa1f3');
+    px(x+2, y+18, 20, 2, '#90108a');
+    // angry eyes
+    px(x+5+wig,  y+10, 4, 4, '#fff');
+    px(x+15+wig, y+10, 4, 4, '#fff');
+    px(x+7+wig,  y+11, 1, 2, '#000');
+    px(x+17+wig, y+11, 1, 2, '#000');
+    // mouth
+    px(x+9, y+16, 6, 2, '#000');
+    // legs
+    px(x, y+12, 2, 2, '#ff3df0');
+    px(x, y+16, 2, 2, '#ff3df0');
+    px(x+22, y+12, 2, 2, '#ff3df0');
+    px(x+22, y+16, 2, 2, '#ff3df0');
+  }
+
+  // Cyan document file
+  function drawDoc(cx, cy) {
+    const w = 22, h = 28;
+    const x = cx - w/2, y = cy - h/2;
+    px(x, y, w, h, '#2ff3ff');
+    px(x, y, w, 2, '#aaf6ff');
+    px(x+w-6, y, 6, 6, '#0a3a55');
+    // lines
+    px(x+3, y+10, w-6, 2, '#0a3a55');
+    px(x+3, y+14, w-6, 2, '#0a3a55');
+    px(x+3, y+18, w-10, 2, '#0a3a55');
+    px(x+3, y+22, w-8, 2, '#0a3a55');
+  }
+
+  // Top server rack header band
+  function drawProdHeader(t) {
+    const y = TILE * PROD_ROW;
+    const h = TILE;
+    // base
+    px(0, y, GW, h, '#04102a');
+    px(0, y, GW, 2, '#1d3c80');
+    px(0, y+h-2, GW, 2, '#02060f');
+
+    // server blocks left and right
+    function rack(rx){
+      px(rx, y+6, 32, h-14, '#0a1a36');
+      px(rx, y+6, 32, 2,    '#3a6dc9');
+      // LEDs
+      for (let i=0;i<4;i++){
+        px(rx+3+i*7, y+10, 4, 2, '#39ff7a');
+        px(rx+3+i*7, y+14, 4, 2, '#2ff3ff');
+        px(rx+3+i*7, y+18, 4, 2, '#ffd83d');
+      }
+    }
+    rack(8);
+    rack(46);
+    rack(GW - 40);
+    rack(GW - 78);
+
+    // glowing dome lights between racks
+    function dome(dx){
+      ctx.save();
+      ctx.shadowBlur = 12; ctx.shadowColor = '#7ed4ff';
+      ctx.fillStyle = '#7ed4ff';
+      ctx.beginPath(); ctx.arc(dx, y+h-8, 5, 0, Math.PI, true); ctx.fill();
+      ctx.restore();
+      px(dx-7, y+h-6, 14, 2, '#1a4a8a');
+    }
+    dome(118); dome(GW/2); dome(GW-118);
+
+    // PROD sign centered
+    const w = 96, sh = 22;
+    const sx = GW/2 - w/2, sy = y + 6;
+    px(sx-2, sy-2, w+4, sh+4, '#0a1a36');
+    px(sx, sy, w, sh, '#001a08');
+    px(sx, sy, w, 2, '#39ff7a');
+    px(sx, sy+sh-2, w, 2, '#0a4a14');
+    const blink = Math.floor(t/300)%2 === 0;
+    txtC('PROD', GW/2, sy+5, blink ? '#39ff7a' : '#80ffb0', 14);
+  }
+
+  // Direction arrow at lane edge
+  function drawDirArrow(x, y, dir, color){
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.shadowBlur = 8; ctx.shadowColor = color;
+    if (dir > 0){
+      // right arrow
+      ctx.fillRect(x-6, y-2, 10, 4);
+      ctx.fillRect(x+2, y-4, 2, 8);
+      ctx.fillRect(x+4, y-2, 2, 4);
+      ctx.fillRect(x+6, y, 2, 0);
+    } else {
+      ctx.fillRect(x-4, y-2, 10, 4);
+      ctx.fillRect(x-4, y-4, 2, 8);
+      ctx.fillRect(x-6, y-2, 2, 4);
+    }
+    ctx.restore();
+  }
+
+  // Prototype zone props
+  function drawTerminal(cx, cy){
+    const x = cx-16, y = cy-14;
+    px(x, y, 32, 22, '#0a1a36');
+    px(x+1, y+1, 30, 16, '#001020');
+    px(x, y+22, 32, 4, '#0a1a36');
+    txt('LH>_', x+4, y+5, '#39ff7a', 9);
+    txt('LOCALHOST', x-4, y-8, '#2ff3ff', 6);
+  }
+  function drawMug(cx, cy){
+    const x = cx-10, y = cy-10;
+    px(x, y+2, 18, 18, '#ffe1e1');
+    px(x, y+2, 18, 2, '#ff80a0');
+    px(x+18, y+6, 4, 8, '#ffe1e1');
+    px(x+5, y-6, 1, 6, '#aaa');
+    px(x+10, y-8, 1, 8, '#aaa');
+  }
+  function drawNote(cx, cy){
+    const x = cx-10, y = cy-12;
+    px(x, y, 20, 22, '#ffd83d');
+    px(x, y, 20, 2, '#fff39a');
+    px(x+2, y+5,  16, 1, '#a87900');
+    px(x+2, y+9,  16, 1, '#a87900');
+    px(x+2, y+13, 12, 1, '#a87900');
+    px(x+2, y+17, 14, 1, '#a87900');
+  }
+  function drawDemo(cx, cy){
+    const x = cx-18, y = cy-14;
+    px(x, y, 36, 22, '#0a1a36');
+    px(x+2, y+2, 32, 16, '#001020');
+    px(x, y+22, 36, 4, '#0a1a36');
+    txt('DEMO', x+8, y+5, '#2ff3ff', 9);
+  }
+  function drawServerBlock(cx, cy){
+    const x = cx-12, y = cy-12;
+    px(x, y, 24, 24, '#3a6dc9');
+    px(x, y, 24, 2, '#7ec0ff');
+    for (let i=0;i<3;i++){
+      px(x+4+i*7, y+5,  4, 2, '#39ff7a');
+      px(x+4+i*7, y+11, 4, 2, '#ffd83d');
+      px(x+4+i*7, y+17, 4, 2, '#ff3df0');
+    }
+  }
+
+  // ============================================================
+  // Lane definitions
+  // ============================================================
+
+  // River (cyan orbs as platforms) — original sparser layout
+  const RIVER_LANES = [
+    { row: RIVER_ROWS[0], dir: -1, speed: 70, spacing: 130, kind: 'orb', halfW: 16 },
+    { row: RIVER_ROWS[1], dir:  1, speed: 90, spacing: 110, kind: 'orb', halfW: 16 },
+    { row: RIVER_ROWS[2], dir: -1, speed: 60, spacing: 145, kind: 'orb', halfW: 16 },
+    { row: RIVER_ROWS[3], dir:  1, speed: 80, spacing: 120, kind: 'orb', halfW: 16 },
+  ];
+
+  // Purple infrastructure band: DB (hazard), API (hazard), Shield (safe ride)
+  const PURPLE_LANES = [
+    { row: PURPLE_DB_ROW,     dir: -1, speed: 50,  spacing: 140, kind: 'db',     halfW: 32, safe:false },
+    { row: PURPLE_API_ROW,    dir:  1, speed: 75,  spacing: 110, kind: 'apitok', halfW: 20, safe:false },
+    { row: PURPLE_SHIELD_ROW, dir: -1, speed: 55,  spacing: 110, kind: 'shield', halfW: 16, safe:true  },
+  ];
+
+  // Firewall gates resolved per-level (see LEVELS[].gates)
+  function currentGates(){ return LEVELS[state.levelIdx].gates; }
+
+  // Road lanes
+  const ROAD_LANES = [
+    { row: ROAD_ROW_MIX,   dir: -1, speed: 80,  spacing: 90,  kind: 'mix',   halfW: 16 },
+    { row: ROAD_ROW_DOCS,  dir:  1, speed: 95,  spacing: 80,  kind: 'doc',   halfW: 12 },
+    { row: ROAD_ROW_API,   dir: -1, speed: 60,  spacing: 130, kind: 'api',   halfW: 18 },
+    { row: ROAD_ROW_ERR,   dir:  1, speed: 110, spacing: 100, kind: 'err',   halfW: 14 },
+    { row: ROAD_ROW_ROGUE, dir: -1, speed: 70,  spacing: 110, kind: 'rogue', halfW: 14 },
+  ];
+
+  function makeLaneItems(lane){
+    const items = [];
+    const total = GW + lane.spacing*2;
+    const n = Math.ceil(total / lane.spacing) + 1;
+    let startX = lane.dir > 0 ? -lane.spacing : GW + lane.spacing;
+    const mixSeq = ['rogue','err','api','err','rogue'];
+    for (let i=0; i<n; i++){
+      const it = { x: startX + i * lane.spacing * lane.dir * -1 };
+      if (lane.kind === 'mix') it.sub = mixSeq[i % mixSeq.length];
+      items.push(it);
+    }
+    return items;
+  }
+  RIVER_LANES.forEach(l => l.items = makeLaneItems(l));
+  PURPLE_LANES.forEach(l => l.items = makeLaneItems(l));
+  ROAD_LANES.forEach(l => l.items = makeLaneItems(l));
+
+  // ============================================================
+  // Game state
+  // ============================================================
+  const state = {
+    mode: 'title',                  // 'title' | 'levelintro' | 'play' | 'gameover' | 'win'
+    levelIdx: 0,                    // 0..2
+    deploys: 0,                     // successful crossings on current level
+    requiredDeploys: 1,             // how many crossings needed to clear a level
+    introTimer: 0,                  // counts down during 'levelintro'
+    score: 0,
+    hi:    12500,
+    lives: START_LIVES,
+    time:  ROUND_TIME,
+    docksReached: 0,
+    player: {
+      col: Math.floor(COLS/2),
+      row: START_ROW,
+      px: 0, py: 0,
+      tx: 0, ty: 0,
+      hopTime: 0,
+    },
+    last: performance.now(),
+    timerAcc: 0,
+    flash: 0,
+  };
+
+  function currentLevel(){ return LEVELS[state.levelIdx]; }
+
+  // Apply current level multipliers to live lane configs
+  function applyLevelTuning(){
+    const lvl = currentLevel();
+    const all = [...RIVER_LANES, ...PURPLE_LANES, ...ROAD_LANES];
+    all.forEach(lane => {
+      if (lane._baseSpeed   == null) lane._baseSpeed   = lane.speed;
+      if (lane._baseSpacing == null) lane._baseSpacing = lane.spacing;
+      lane.speed   = lane._baseSpeed   * lvl.mult.speed;
+      lane.spacing = lane._baseSpacing * lvl.mult.spacing;
+      lane.items = makeLaneItems(lane);
+    });
+  }
+
+  function placePlayerAtStart() {
+    // The "player" here is the AGENT ORB. The panda operator is fixed.
+    state.player.col = AGENT_START_COL;
+    state.player.row = AGENT_START_ROW;
+    state.player.px = state.player.tx = tileX(state.player.col);
+    state.player.py = state.player.ty = tileY(state.player.row);
+  }
+
+  function startGame(){
+    state.score = 0;
+    state.lives = START_LIVES;
+    state.docksReached = 0;
+    state.levelIdx = 0;
+    enterLevelIntro();
+  }
+  function enterLevelIntro(){
+    state.mode = 'levelintro';
+    state.introTimer = 2.4;
+    state.deploys = 0;
+    const lvl = currentLevel();
+    state.time = lvl.time;
+    state.timerAcc = 0;
+    applyLevelTuning();
+    placePlayerAtStart();
+    hideOverlay();
+  }
+  function startLevel(){
+    state.mode = 'play';
+  }
+  function softReset(){
+    state.time = currentLevel().time;
+    state.timerAcc = 0;
+    placePlayerAtStart();
+  }
+  function advanceLevel(){
+    // Kick off celebration on the agent's face — happy smile, then scrolling code.
+    state.mode = 'celebrating';
+    state.celebrationTime = 0;
+    state.celebrationDuration = 2.6;
+  }
+  function _afterCelebration(){
+    if (state.levelIdx >= LEVELS.length - 1){
+      state.mode = 'win';
+      showOverlay('DEPLOYED!',
+        `Final score: ${state.score}`,
+        'All three environments cleared.',
+        'PLAY AGAIN');
+    } else {
+      state.levelIdx++;
+      enterLevelIntro();
+    }
+  }
+  function loseLife(){
+    state.lives--;
+    state.flash = 0.4;
+    if (state.lives <= 0){
+      state.mode = 'gameover';
+      showOverlay('GAME OVER',
+        `Score: ${state.score}`,
+        'Press R or hit the button to play again.',
+        'RESTART');
+    } else {
+      softReset();
+    }
+  }
+
+  // ============================================================
+  // Input
+  // ============================================================
+  function tryMove(dCol, dRow){
+    if (state.mode !== 'play') return;
+    const p = state.player;
+    if (p.hopTime > 0) return;
+    const nc = Math.max(0, Math.min(COLS-1, p.col + dCol));
+    const nr = Math.max(PROD_ROW + 1, Math.min(START_ROW, p.row + dRow));
+    if (nc === p.col && nr === p.row) return;
+    p.col = nc; p.row = nr;
+    p.tx = tileX(p.col); p.ty = tileY(p.row);
+    p.hopTime = 0.12;
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.repeat) return;
+    if (state.mode !== 'play'){
+      if (e.key === 'Enter' || e.key === ' '){ startGame(); return; }
+    }
+    if (e.key === 'r' || e.key === 'R'){ startGame(); return; }
+    switch (e.key){
+      case 'ArrowUp': case 'w': case 'W': tryMove(0,-1); break;
+      case 'ArrowDown': case 's': case 'S': tryMove(0, 1); break;
+      case 'ArrowLeft': case 'a': case 'A': tryMove(-1,0); break;
+      case 'ArrowRight': case 'd': case 'D': tryMove( 1,0); break;
+    }
+  });
+  document.querySelectorAll('#touchpad button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const d = btn.dataset.dir;
+      if (d === 'up') tryMove(0,-1);
+      else if (d === 'down') tryMove(0,1);
+      else if (d === 'left') tryMove(-1,0);
+      else if (d === 'right') tryMove(1,0);
+    });
+  });
+
+  const overlay = document.getElementById('overlay');
+  const overlayTitle = document.getElementById('overlay-title');
+  const overlayLine1 = document.getElementById('overlay-line1');
+  const overlayLine2 = document.getElementById('overlay-line2');
+  const overlayBtn = document.getElementById('overlay-btn');
+  function showOverlay(title, l1, l2, btn){
+    overlay.style.display = 'flex';
+    overlayTitle.textContent = title;
+    overlayLine1.textContent = l1;
+    overlayLine2.textContent = l2;
+    overlayBtn.textContent = btn;
+  }
+  function hideOverlay(){ overlay.style.display = 'none'; }
+  overlayBtn.addEventListener('click', startGame);
+  // Initial state is the canvas-native title screen — no HTML overlay shown.
+  state.mode = 'title';
+
+  // ============================================================
+  // Update
+  // ============================================================
+  function step(lanes, dt){
+    lanes.forEach(lane => {
+      const dx = lane.dir * lane.speed * dt;
+      const range = GW + lane.spacing * 2;
+      lane.items.forEach(it => {
+        it.x += dx;
+        if (lane.dir > 0 && it.x > GW + lane.spacing) it.x -= range;
+        if (lane.dir < 0 && it.x < -lane.spacing)     it.x += range;
+      });
+    });
+  }
+
+  function update(dt){
+    step(RIVER_LANES, dt);
+    step(PURPLE_LANES, dt);
+    step(ROAD_LANES, dt);
+
+    if (state.mode === 'levelintro'){
+      state.introTimer -= dt;
+      if (state.introTimer <= 0) startLevel();
+      return;
+    }
+    if (state.mode === 'celebrating'){
+      state.celebrationTime += dt;
+      // Keep the orb's hop / position interpolation animating during celebration
+      const p = state.player;
+      if (p.hopTime > 0) p.hopTime = Math.max(0, p.hopTime - dt);
+      p.px += (p.tx - p.px) * Math.min(1, dt * 22);
+      p.py += (p.ty - p.py) * Math.min(1, dt * 22);
+      if (state.celebrationTime >= state.celebrationDuration){
+        _afterCelebration();
+      }
+      return;
+    }
+    if (state.mode !== 'play') return;
+
+    state.timerAcc += dt;
+    if (state.timerAcc >= 1){
+      state.timerAcc -= 1;
+      state.time--;
+      if (state.time <= 0){ loseLife(); return; }
+    }
+    if (state.flash > 0) state.flash = Math.max(0, state.flash - dt);
+
+    const p = state.player;
+    // Detect the instant the hop completes ("justLanded") so we can magnetically
+    // snap the player onto whichever platform is closest when they touch down.
+    const prevHop = p.hopTime;
+    if (p.hopTime > 0) p.hopTime = Math.max(0, p.hopTime - dt);
+    const justLanded = prevHop > 0 && p.hopTime === 0;
+    p.px += (p.tx - p.px) * Math.min(1, dt * 22);
+    p.py += (p.ty - p.py) * Math.min(1, dt * 22);
+
+    const pr = p.row;
+    // Use the LOGICAL tile position (p.tx/p.ty) for collision so the visual
+    // hop interpolation doesn't briefly drag the hitbox through hazards/water.
+    const playerX = p.tx;
+    const playerY = p.ty;
+    const inFlight = p.hopTime > 0;
+
+    // RIVER — orbs are platforms (with magnetic landing assist)
+    if (RIVER_ROWS.includes(pr)){
+      const lane = RIVER_LANES.find(l => l.row === pr);
+
+      // 1) Magnetic landing: when the hop just completed, find the closest orb
+      //    within a generous radius and snap the player onto it. This emulates
+      //    classic Frogger "you just need to land near a log" behaviour.
+      if (justLanded){
+        let bestOrb = null;
+        let bestDist = TILE * 1.25;            // ~50px catch radius on landing
+        for (const it of lane.items){
+          const d = Math.abs(playerX - it.x);
+          if (d < bestDist){ bestDist = d; bestOrb = it; }
+        }
+        if (bestOrb){
+          p.tx = bestOrb.x;
+          p.px = bestOrb.x;
+          p.col = Math.round((p.tx - TILE/2) / TILE);
+        } else {
+          loseLife(); return;
+        }
+      }
+
+      // 2) Continuous "riding" check — drifts the player with the orb beneath.
+      let onPlatform = false, drift = 0;
+      for (const it of lane.items){
+        if (Math.abs(p.tx - it.x) <= lane.halfW + 8){
+          onPlatform = true;
+          drift = lane.dir * lane.speed;
+          break;
+        }
+      }
+      if (onPlatform){
+        p.tx += drift * dt;
+        p.px += drift * dt;
+        p.col = Math.round((p.tx - TILE/2) / TILE);
+        if (p.tx < -8 || p.tx > GW + 8){ loseLife(); return; }
+      } else if (!inFlight && !justLanded){
+        loseLife(); return;
+      }
+    }
+
+    // PURPLE band
+    if ([PURPLE_DB_ROW, PURPLE_API_ROW, PURPLE_SHIELD_ROW].includes(pr)){
+      const lane = PURPLE_LANES.find(l => l.row === pr);
+      if (lane.safe){
+        // shield = ride
+        let onP = false, drift = 0;
+        for (const it of lane.items){
+          if (Math.abs(playerX - it.x) <= lane.halfW + 4){ onP = true; drift = lane.dir * lane.speed; break; }
+        }
+        if (onP){
+          p.tx += drift * dt; p.px += drift * dt;
+          p.col = Math.round((p.tx - TILE/2) / TILE);
+          if (p.tx < -8 || p.tx > GW + 8){ loseLife(); return; }
+        }
+        // walking on purple floor between shields is fine (it's a "rail")
+      } else if (!inFlight){
+        // hazard collision (skip while mid-hop)
+        for (const it of lane.items){
+          if (Math.abs(playerX - it.x) <= lane.halfW){
+            loseLife(); return;
+          }
+        }
+      }
+    }
+
+    // FIREWALL row — walls everywhere except at gate openings (full tile wide)
+    if (pr === FIREWALL_ROW && !inFlight){
+      let inGate = false;
+      for (const gx of currentGates()){
+        if (Math.abs(playerX - gx) <= 22){ inGate = true; break; }
+      }
+      if (!inGate){
+        loseLife(); return;
+      }
+    }
+
+    // ROAD lanes — collide with hazards (skip while mid-hop)
+    if ([ROAD_ROW_MIX, ROAD_ROW_DOCS, ROAD_ROW_API, ROAD_ROW_ERR, ROAD_ROW_ROGUE].includes(pr) && !inFlight){
+      const lane = ROAD_LANES.find(l => l.row === pr);
+      for (const it of lane.items){
+        if (Math.abs(playerX - it.x) <= lane.halfW){
+          loseLife(); return;
+        }
+      }
+    }
+
+    // Reached top dock area
+    if (pr === PROD_ROW + 1 && p.row === PROD_ROW + 1){
+      // walking onto the row directly under PROD header counts as success
+      // We require the player to keep moving up — restrict row ceiling so reaching this row IS the goal
+    }
+    // Reached the PROD header row → successful deploy
+    if (p.row <= PROD_ROW){
+      const bonus = 1500 + Math.max(0, state.time * 10) + state.levelIdx * 1000;
+      state.score += bonus;
+      state.docksReached++;
+      state.deploys++;
+      if (state.deploys >= state.requiredDeploys){
+        advanceLevel();
+      } else {
+        softReset();
+      }
+    }
+
+    if (state.score > state.hi) state.hi = state.score;
+  }
+
+  // Special: allow stepping into PROD_ROW as a "deploy" move.
+  // We handle this by overriding the row ceiling when player is in row PROD_ROW+1 and presses up.
+  // Hook into tryMove: detect row ≤ PROD_ROW post-move.
+  const _origTryMove = tryMove;
+  // Use a wrapper that allows reaching PROD_ROW once
+  function tryMoveWrapped(dCol, dRow){
+    if (state.mode !== 'play') return;
+    const p = state.player;
+    if (p.hopTime > 0) return;
+    let nc = Math.max(0, Math.min(COLS-1, p.col + dCol));
+    let nr = p.row + dRow;
+    // Floor is the top of the prototype zone — orb can retreat home but not into the panda
+    nr = Math.max(PROD_ROW, Math.min(AGENT_START_ROW, nr));
+    if (nc === p.col && nr === p.row) return;
+    p.col = nc; p.row = nr;
+    p.tx = tileX(p.col); p.ty = tileY(p.row);
+    p.hopTime = 0.12;
+  }
+  tryMove = tryMoveWrapped;
+
+  // ============================================================
+  // Render
+  // ============================================================
+
+  function drawHUD() {
+    px(0, 0, GW, TILE, '#000');
+
+    txt('1-UP', 12, 4, '#ff3df0', 8);
+    txt(String(state.score).padStart(6,'0'), 12, 16, '#ff80c8', 10);
+
+    // Redpanda logo + LEVEL chip on the left
+    drawRpLogo(78, 10, 0.9);
+    const lvl = currentLevel();
+    txt(`LV ${state.levelIdx+1}`, 92, 4,  lvl.color, 8);
+    txt(lvl.name,                 92, 16, '#fff5e1', 8);
+
+    txtC('HI-SCORE', GW/2, 4, '#ff3df0', 8);
+    txtC(String(state.hi).padStart(6,'0'), GW/2, 16, '#ff80c8', 10);
+
+    txt('TIME', GW - 110, 4, '#ffd83d', 8);
+    const m = String(Math.floor(state.time/60));
+    const s = String(state.time%60).padStart(2,'0');
+    txt(`${m}:${s}`, GW - 110, 16, '#fff39a', 10);
+
+    // green timer bar
+    const cells = 5;
+    const roundTimeForLevel = lvl.time;
+    const filled = Math.ceil((state.time / roundTimeForLevel) * cells);
+    const barX = GW - 56, barY = 18, cw = 9, ch = 14;
+    px(barX-2, barY-2, cells*(cw+1)+3, ch+4, '#222');
+    for (let i=0;i<cells;i++){
+      const c = i < filled ? '#39ff7a' : '#0a2a14';
+      px(barX + i*(cw+1), barY, cw, ch, c);
+      px(barX + i*(cw+1), barY, cw, 2, i<filled ? '#7affb0' : '#0a2a14');
+    }
+  }
+
+  function drawRiverBackground() {
+    const y0 = TILE * RIVER_ROWS[0];
+    const h  = TILE * RIVER_ROWS.length;
+    px(0, y0, GW, h, '#02061a');
+    // streaky horizontal lines per lane
+    RIVER_LANES.forEach(lane => {
+      const ly = tileY(lane.row);
+      // lane base
+      px(0, ly - TILE/2 + 2, GW, TILE - 4, '#04102a');
+      // streak lines
+      for (let x=0; x<GW; x+=6){
+        px(x, ly - 6, 3, 1, '#0a3a78');
+        px(x, ly + 4, 3, 1, '#0a3a78');
+      }
+    });
+  }
+
+  function drawPurpleBackground() {
+    const y0 = TILE * PURPLE_DB_ROW;
+    const h  = TILE * 3;
+    px(0, y0, GW, h, '#100022');
+    // lane bands
+    [PURPLE_DB_ROW, PURPLE_API_ROW, PURPLE_SHIELD_ROW].forEach(r => {
+      const ly = tileY(r);
+      px(0, ly - TILE/2 + 2, GW, TILE - 4, '#1a0030');
+      for (let x=0; x<GW; x+=8){
+        px(x, ly - 6, 3, 1, '#3a0a78');
+        px(x, ly + 4, 3, 1, '#3a0a78');
+      }
+    });
+  }
+
+  function drawFirewallBackground(){
+    const y0 = TILE * FIREWALL_ROW;
+    px(0, y0, GW, TILE, '#100022');
+    px(0, y0, GW, 2, '#3a0a78');
+    px(0, y0+TILE-2, GW, 2, '#3a0a78');
+  }
+
+  function drawRoadBackground(){
+    const y0 = TILE * ROAD_ROW_MIX;
+    const h  = TILE * 5;
+    px(0, y0, GW, h, '#080014');
+    [ROAD_ROW_MIX, ROAD_ROW_DOCS, ROAD_ROW_API, ROAD_ROW_ERR, ROAD_ROW_ROGUE].forEach(r => {
+      const ly = tileY(r) + TILE/2 - 1;
+      // dashed line between lanes
+      for (let x=4; x<GW; x+=14){
+        px(x, ly, 8, 2, '#6a1a8a');
+      }
+    });
+  }
+
+  function drawPrototypeZone() {
+    const y0 = TILE * PROTOTYPE_ROWS[0];
+    const h  = TILE * PROTOTYPE_ROWS.length;
+    px(0, y0, GW, h, '#04200d');
+    px(0, y0, GW, 2, '#39ff7a');
+    // grass speckle
+    for (let y = y0+4; y < y0 + h; y += 6){
+      for (let x = (y % 12 === 0 ? 0 : 4); x < GW; x += 8){
+        px(x, y, 2, 2, '#0a6e30');
+      }
+    }
+    // props arranged around the centered operator panda
+    const py = tileY(START_ROW);
+    drawTerminal(GW * 0.09, py - 4);
+    drawMug(     GW * 0.22, py - 2);
+    drawNote(    GW * 0.34, py - 2);
+    // (operator panda renders at GW * 0.5 in main render)
+    drawServerBlock(GW * 0.66, py - 2);
+    drawServerBlock(GW * 0.78, py - 2);
+    drawDemo(    GW * 0.91, py - 4);
+
+    // label
+    txtC('PROTOTYPE ZONE', GW/2, GH - 18, '#39ff7a', 11);
+  }
+
+  function drawArrowsForLanes(){
+    // river → blue arrows
+    RIVER_LANES.forEach(lane => {
+      drawDirArrow(lane.dir < 0 ? 10 : GW-10, tileY(lane.row), lane.dir, '#3aaaff');
+    });
+    // purple → purple arrows
+    PURPLE_LANES.forEach(lane => {
+      drawDirArrow(lane.dir < 0 ? 10 : GW-10, tileY(lane.row), lane.dir, '#a04bff');
+    });
+    // firewall row arrow (right)
+    drawDirArrow(GW-10, tileY(FIREWALL_ROW), 1, '#a04bff');
+    // road → magenta
+    ROAD_LANES.forEach(lane => {
+      drawDirArrow(lane.dir < 0 ? 10 : GW-10, tileY(lane.row), lane.dir, '#ff3df0');
+    });
+  }
+
+  function drawRiverItems(t){
+    RIVER_LANES.forEach(lane => {
+      const ly = tileY(lane.row);
+      lane.items.forEach(it => drawOrb(it.x, ly, t, lane.dir));
+    });
+  }
+
+  function drawPurpleItems(){
+    PURPLE_LANES.forEach(lane => {
+      const ly = tileY(lane.row);
+      lane.items.forEach(it => {
+        if (lane.kind === 'db')     drawDB(it.x, ly);
+        if (lane.kind === 'apitok') drawApiToken(it.x, ly);
+        if (lane.kind === 'shield') drawShield(it.x, ly);
+      });
+    });
+  }
+
+  function drawFirewallRow(){
+    const ly = tileY(FIREWALL_ROW);
+    const gates = currentGates();
+    // One tower per tile column so gates always align with where the player can stand
+    for (let c = 0; c < COLS; c++){
+      const xx = tileCx(c);
+      const isGate = gates.some(gx => Math.abs(xx - gx) <= 4);
+      drawFirewall(xx, ly, isGate);
+    }
+  }
+
+  function drawRoadItems(t){
+    ROAD_LANES.forEach(lane => {
+      const ly = tileY(lane.row);
+      lane.items.forEach(it => {
+        switch (lane.kind){
+          case 'mix':
+            if (it.sub === 'rogue') drawRogue(it.x, ly, t);
+            else if (it.sub === 'err') drawErr(it.x, ly);
+            else if (it.sub === 'api') drawApiCrown(it.x, ly);
+            break;
+          case 'doc':   drawDoc(it.x, ly); break;
+          case 'api':   drawApiCrown(it.x, ly); break;
+          case 'err':   drawErr(it.x, ly); break;
+          case 'rogue': drawRogue(it.x, ly, t); break;
+        }
+      });
+    });
+  }
+
+  // Chunky beveled arcade title (PROD RUN treatment)
+  // Renders to an offscreen canvas with stacked extrusion + yellow top sliver,
+  // then draws back row-by-row with a horizontal scale that grows toward the
+  // bottom — producing a subtle Astro-Duel-style 3D forward-tilt perspective.
+  const _titleOff   = document.createElement('canvas');
+  const _titleOffCtx = _titleOff.getContext('2d');
+  function drawBeveledTitle(text, cx, cy, size){
+    // Measure
+    ctx.save();
+    ctx.font = `900 ${size}px monospace`;
+    const tw = ctx.measureText(text).width;
+    ctx.restore();
+
+    const padX = 16;            // horizontal padding (covers bevel + glow)
+    const padTop = 6;
+    const padBot = 16;          // bottom padding so 9px bevel extrusion fits
+    const ow = Math.ceil(tw) + padX * 2;
+    const oh = Math.ceil(size * 1.05) + padTop + padBot;
+
+    // Resize offscreen canvas if needed
+    if (_titleOff.width !== ow || _titleOff.height !== oh) {
+      _titleOff.width = ow;
+      _titleOff.height = oh;
+    }
+    const o = _titleOffCtx;
+    o.imageSmoothingEnabled = false;
+    o.clearRect(0, 0, ow, oh);
+    o.font = `900 ${size}px monospace`;
+    o.textBaseline = 'top';
+
+    // Deep extruded shadow stack (dark purple → mid purple)
+    const stack = [
+      { ox: 8, oy: 9, c: '#0a0028' },
+      { ox: 7, oy: 8, c: '#1a0040' },
+      { ox: 6, oy: 7, c: '#2a0560' },
+      { ox: 5, oy: 6, c: '#3a0a78' },
+      { ox: 4, oy: 5, c: '#4a1090' },
+      { ox: 3, oy: 4, c: '#5a1aa6' },
+      { ox: 2, oy: 3, c: '#6a25b8' },
+      { ox: 1, oy: 2, c: '#7a30c8' },
+    ];
+    const baseX = padX;
+    const baseY = padTop;
+    for (const s of stack) {
+      o.fillStyle = s.c;
+      o.fillText(text, baseX + s.ox, baseY + s.oy);
+    }
+    // Yellow top sliver
+    o.fillStyle = '#ffd83d';
+    o.fillText(text, baseX, baseY - 2);
+    // Light face slightly down so the yellow only shows on the top edge
+    o.fillStyle = '#7af5e8';
+    o.fillText(text, baseX, baseY + 1);
+    // Crisp cyan main face
+    o.fillStyle = '#39ddd6';
+    o.fillText(text, baseX, baseY);
+
+    // ===== Draw back to main canvas with row-by-row perspective =====
+    // Top row scaleX = 1.0, bottom row scaleX = 1.18 — subtle forward tilt
+    const topScale = 1.00;
+    const botScale = 1.18;
+    ctx.save();
+    ctx.imageSmoothingEnabled = false;
+    // Soft glow behind whole title
+    ctx.shadowBlur = 18; ctx.shadowColor = '#39ddd6';
+    for (let y = 0; y < oh; y++) {
+      const t = oh > 1 ? y / (oh - 1) : 0;
+      const sx = topScale + (botScale - topScale) * t;
+      const drawW = ow * sx;
+      ctx.drawImage(_titleOff, 0, y, ow, 1, (cx - drawW/2)|0, (cy + y)|0, drawW|0, 1);
+    }
+    ctx.restore();
+
+    // Return the rendered bounds so callers can place the underline directly below
+    return { width: ow * botScale, height: oh, bottomY: cy + oh };
+  }
+
+  // ===== TITLE SCREEN =====
+  function drawTitleScreen(t){
+    px(0, 0, GW, GH, '#000');
+    // starfield-ish backdrop
+    for (let i=0;i<60;i++){
+      const sx = (i * 73 + Math.floor(t/40)) % GW;
+      const sy = (i * 41) % GH;
+      const c = (i % 5 === 0) ? '#2ff3ff' : (i % 3 === 0 ? '#ff3df0' : '#666');
+      px(sx, sy, 1, 1, c);
+    }
+    // Decorative top server band
+    px(0, 16, GW, 6, '#04102a');
+    px(0, 16, GW, 1, '#1d3c80');
+    // Decorative bottom grass band
+    px(0, GH-32, GW, 32, '#04200d');
+    px(0, GH-32, GW, 2, '#39ff7a');
+    for (let x=0; x<GW; x+=8){
+      px(x, GH-26, 2, 2, '#0a6e30');
+    }
+
+    // ===== Header: Redpanda logo + presents =====
+    drawRpLogo(GW/2, 70, 2.2);
+    txtC('REDPANDA PRESENTS', GW/2, 122, '#ff5a3c', 15);
+
+    // ===== Big chunky beveled "PROD RUN" with subtle 3D perspective =====
+    const titleY = 152;
+    const titleSize = 72;
+    const titleBounds = drawBeveledTitle('PROD RUN', GW/2, titleY, titleSize);
+
+    // Decorative underline bar — directly under the title
+    const blink = Math.floor(t/350) % 2;
+    const underlineY = titleBounds.bottomY - 4;
+    const underlineW = Math.min(GW - 80, titleBounds.width * 0.72);
+    px(GW/2 - underlineW/2, underlineY,     underlineW, 3, blink ? '#ff3df0' : '#ffd83d');
+    px(GW/2 - underlineW/2, underlineY + 4, underlineW, 1, '#7a30c8');
+
+    // Subtitle
+    txtC('A RED PANDA AGENT ARCADE', GW/2, underlineY + 14, '#2ff3ff', 10);
+
+    // ===== Operator panda + agent orb pose =====
+    drawOperatorPanda(GW/2 - 70, 330, t, true);
+    drawSignalBeam(GW/2 - 70, 310, GW/2 + 70, 300, t);
+    drawAgentOrb(GW/2 + 70, 300, t);
+
+    // ===== 3 LEVEL preview chips =====
+    const chipsY = 440;
+    LEVELS.forEach((lvl, i) => {
+      const cw = 116, ch = 38;
+      const cx = GW * (i + 1) / (LEVELS.length + 1);
+      const cy = chipsY;
+      px(cx - cw/2 - 1, cy - ch/2 - 1, cw + 2, ch + 2, '#0a1a36');
+      px(cx - cw/2,     cy - ch/2,     cw,     ch,     '#001a08');
+      px(cx - cw/2,     cy - ch/2,     cw,     2,      lvl.color);
+      px(cx - cw/2,     cy + ch/2 - 2, cw,     2,      '#0a4a14');
+      txtC(`LV ${i+1}`, cx, cy - 13, lvl.color, 9);
+      txtC(lvl.name,    cx, cy + 1,  '#fff5e1', 11);
+      txtC(lvl.sub,     cx, cy + 16, '#7af5e8', 6);
+    });
+
+    // ===== Press start prompt — blinking =====
+    const startBlink = Math.floor(t/450) % 2;
+    if (startBlink){
+      txtC('PRESS START', GW/2, 540, '#39ff7a', 22);
+    }
+    txtC('ENTER · SPACE · CLICK', GW/2, 580, '#7af5e8', 9);
+    txtC('ARROWS / WASD TO MOVE · R TO RESTART', GW/2, 600, '#666', 7);
+
+    // Footer
+    txtC('© 2026 PROTOTYPE ZONE', GW/2, GH - 14, '#39ff7a', 7);
+  }
+
+  // ===== LEVEL INTRO =====
+  function drawLevelIntro(t){
+    // dim background
+    ctx.save(); ctx.globalAlpha = 0.55;
+    px(0, 0, GW, GH, '#000');
+    ctx.restore();
+    const lvl = currentLevel();
+    const cy = GH/2;
+    px(GW/2 - 160, cy - 80, 320, 160, '#0a1a36');
+    px(GW/2 - 160, cy - 80, 320, 4,   lvl.color);
+    px(GW/2 - 160, cy + 76, 320, 4,   '#0a4a14');
+    drawRpLogo(GW/2, cy - 50, 2);
+    txtC(`LEVEL ${state.levelIdx + 1} / 3`, GW/2, cy - 22, '#7af5e8', 9);
+    txtC(lvl.name, GW/2, cy - 6, lvl.color, 22);
+    txtC(lvl.sub,  GW/2, cy + 24, '#fff5e1', 9);
+    const dots = '.'.repeat((Math.floor(t/250) % 4));
+    txtC(`DEPLOYING${dots}`, GW/2, cy + 50, '#39ff7a', 10);
+  }
+
+  function render(t){
+    if (state.mode === 'title'){
+      drawTitleScreen(t);
+      return;
+    }
+
+    px(0, 0, GW, GH, '#000');
+
+    drawHUD();
+    drawProdHeader(t);
+
+    // Backgrounds
+    drawRiverBackground();
+    drawPurpleBackground();
+    drawFirewallBackground();
+    drawRoadBackground();
+    drawPrototypeZone();
+
+    // Items
+    drawRiverItems(t);
+    drawPurpleItems();
+    drawFirewallRow();
+    drawRoadItems(t);
+
+    // Arrows last so they sit on top
+    drawArrowsForLanes();
+
+    // Stationary operator panda (the controller)
+    const transmitting = (state.mode === 'play') && (state.player.hopTime > 0 || Math.floor(t/300)%2===0);
+    drawOperatorPanda(OPERATOR_X, OPERATOR_Y, t, transmitting);
+
+    // Signal beam from operator to agent orb
+    if (state.mode === 'play'){
+      drawSignalBeam(OPERATOR_X, OPERATOR_Y - 18, state.player.px, state.player.py, t);
+    }
+
+    // Agent orb (the player-controlled unit) — face changes during celebration.
+    let faceMode = 'normal';
+    let faceTime = 0;
+    if (state.mode === 'celebrating') {
+      faceTime = state.celebrationTime;
+      // Phase 1: smiley face (~0.9s) — Phase 2: scrolling code
+      faceMode = state.celebrationTime < 0.9 ? 'happy' : 'code';
+    }
+    // Tiny celebration bounce on the orb — vertical sine offset
+    let orbBobY = 0;
+    if (state.mode === 'celebrating') {
+      orbBobY = Math.sin(state.celebrationTime * 8) * 3;
+    }
+    drawAgentOrb(state.player.px, state.player.py + orbBobY, t, faceMode, faceTime);
+
+    // Floating "LEVEL CLEAR!" tag during celebration
+    if (state.mode === 'celebrating'){
+      const tagY = state.player.py - 30 - Math.min(20, state.celebrationTime * 30);
+      const blink = Math.floor(state.celebrationTime * 8) % 2;
+      const c = blink ? '#39ff7a' : '#ffd83d';
+      // shadow
+      txtC('LEVEL CLEAR!', state.player.px + 1, tagY + 1, '#0a0028', 12);
+      txtC('LEVEL CLEAR!', state.player.px,     tagY,     c,         12);
+      // sparkles around the orb
+      for (let i = 0; i < 6; i++){
+        const ang = state.celebrationTime * 4 + i * (Math.PI*2/6);
+        const r = 22 + Math.sin(state.celebrationTime * 6 + i) * 4;
+        const sx = state.player.px + Math.cos(ang) * r;
+        const sy = state.player.py + Math.sin(ang) * r;
+        ctx.save();
+        ctx.shadowBlur = 6; ctx.shadowColor = '#ffd83d';
+        px((sx-1)|0, (sy-1)|0, 2, 2, (i%2) ? '#ffd83d' : '#7af5e8');
+        ctx.restore();
+      }
+    }
+
+    // life chips bottom-left
+    for (let i=0;i<state.lives;i++){
+      const lx = 8 + i*14, ly = GH - 14;
+      px(lx, ly, 10, 10, '#ff7a36');
+      px(lx+1, ly+1, 8, 2, '#ffaa6b');
+      px(lx+2, ly+5, 6, 3, '#fff5e1');
+    }
+
+    if (state.flash > 0){
+      ctx.save();
+      ctx.globalAlpha = state.flash;
+      px(0, 0, GW, GH, '#ff003c');
+      ctx.restore();
+    }
+
+    // Level intro overlay (drawn after game world for nice flash-in)
+    if (state.mode === 'levelintro'){
+      drawLevelIntro(t);
+    }
+
+    if (state.mode === 'gameover'){
+      ctx.save();
+      ctx.globalAlpha = 0.55;
+      px(0, GH/2 - 30, GW, 60, '#000');
+      ctx.restore();
+      txtC('GAME OVER', GW/2, GH/2 - 22, '#ff3df0', 18);
+      txtC('PRESS R TO RESTART', GW/2, GH/2 + 6, '#2ff3ff', 9);
+    }
+  }
+
+  // ============================================================
+  // Loop
+  // ============================================================
+  function loop(now){
+    const dt = Math.min(0.05, (now - state.last) / 1000);
+    state.last = now;
+    update(dt);
+    render(now);
+    requestAnimationFrame(loop);
+  }
+  placePlayerAtStart();
+  requestAnimationFrame((t) => { state.last = t; loop(t); });
+})();
+</script>
+</body>
+</html>
